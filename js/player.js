@@ -302,6 +302,25 @@ export class Player extends EventTarget {
     if (navigator.mediaSession) navigator.mediaSession.metadata = null;
     this.emit('queue'); this.emit('track', { id: null }); this.emit('state');
   }
+  /** Réglages du son changés : on refait le morceau en cours (même position) et ceux préchargés. */
+  async reprocess() {
+    for (const [id, u] of this.urls) if (id !== this.current) { URL.revokeObjectURL(u); this.urls.delete(id); }
+    for (const [id, c] of this.ctrls) if (id !== this.current) c.abort();
+    if (!this.hasSource || this.loading) { this._prefetchSoon(); return; }
+    const id = this.current, seq = this.loadSeq, a = this.audio;
+    let blob;
+    try { blob = await this.getBlob(id, {}); } catch { return; }
+    if (seq !== this.loadSeq || this.current !== id) return;
+    const wasPlaying = this.playing;
+    const old = this.urls.get(id);
+    const url = URL.createObjectURL(blob);
+    this.urls.set(id, url);
+    this.pendingSeek = a.currentTime;
+    a.src = url;
+    if (wasPlaying) a.play().catch(() => {});
+    if (old) URL.revokeObjectURL(old);
+    this._prefetchSoon();
+  }
   _prefetchSoon() { this._gc(); clearTimeout(this._pfTimer); this._pfTimer = setTimeout(() => this._prefetch(), 600); }
 
   setShuffle(on) {

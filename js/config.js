@@ -4,4 +4,4 @@
 export const GOOGLE_CLIENT_ID = '391071690569-a1d11n0fp7b9055pkg7k8sn4njp75ca6.apps.googleusercontent.com';
 
 export const APP_NAME = 'Ménestrel';
-export const APP_VERSION = '0.1.2';
+export const APP_VERSION = '0.1.3';

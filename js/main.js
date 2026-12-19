@@ -9,6 +9,7 @@ import { ic, hydrateIcons } from './icons.js';
 import { buildDemo, demoCovers, demoAudio } from './demo.js';
 import { ls } from './store.js';
 import { APP_VERSION } from './config.js';
+import { BANDS, BAND_LABELS, MAX_DB, PRESETS, PERSO, presetForGenre, isFlat, applyEQ } from './eq.js';
 
 // ---------- utilitaires ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -45,6 +46,11 @@ function throttle(fn, ms) {
 
 // ---------- état ----------
 const DEFAULTS = { theme: 'light', autoCache: true, cacheLimitMB: 1024, rootId: null, rootName: '', lastScan: 0, resume: true, tab: 'albums' };
+const EQ_DEFAULTS = { enabled: false, mode: 'manual', preset: 'plat', custom: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], genreMap: {}, autoDefault: 'plat' };
+function normalizeEq() {
+  const e = S.settings.eq || {};
+  S.settings.eq = { ...EQ_DEFAULTS, ...e, custom: Array.isArray(e.custom) && e.custom.length === 10 ? e.custom.slice() : EQ_DEFAULTS.custom.slice(), genreMap: { ...(e.genreMap || {}) } };
+}
 const S = {
   demo: false,
   settings: { ...DEFAULTS },
@@ -631,6 +637,9 @@ function renderSettings() {
       <div class="set-row"><span class="t2">Écoutés récemment : ${st.autoCount} (${fmtSize(st.autoBytes)}) · Téléchargés : ${st.pinnedCount} (${fmtSize(st.pinnedBytes)})</span></div>
       <div class="set-row"><button class="link" data-act="cache-clear">Vider les morceaux récents</button><button class="link danger" data-act="cache-clear-all">Tout effacer</button></div>
     </section>`}
+    <section><h3>Son</h3>
+      <div class="set-row" data-act="eq-open" role="button"><span>Égaliseur</span><span class="t2">${S.settings.eq.enabled ? (S.settings.eq.mode === 'auto' ? 'Selon le genre' : eqPresetName(S.settings.eq.preset)) : 'Désactivé'} ›</span></div>
+    </section>
     <section><h3>Lecture</h3>
       <label class="set-row"><span>Reprendre là où je m'étais arrêté</span><input type="checkbox" class="switch" data-change="resume" ${S.settings.resume ? 'checked' : ''}></label>
     </section>
@@ -667,6 +676,122 @@ async function renderPicker() {
     if (seq !== P.seq) return;
     if (e instanceof drive.AuthError) { needAuth(); closePage(); return; }
     $('#fp-list').innerHTML = `<div class="empty small"><p>Impossible de lire Drive : ${esc(e.message)}</p></div>`;
+  }
+}
+
+// ---------- égaliseur ----------
+const eqPresetName = id => (id === PERSO ? 'Personnalisé' : PRESETS[id]?.name || 'Plat');
+let eqApplyTimer = null;
+function eqChanged() {
+  saveSettings();
+  updateEqChip();
+  clearTimeout(eqApplyTimer);
+  eqApplyTimer = setTimeout(() => player.reprocess(), 700);
+}
+function updateEqChip() {
+  const b = $('#b-eq');
+  if (b) b.classList.toggle('on', !!S.settings.eq?.enabled);
+}
+function openEq() {
+  renderEq();
+  showPage('eq');
+}
+function libraryGenres() {
+  const g = new Map();
+  for (const t of S.tracks.values()) {
+    const k = norm(t.genre);
+    if (!k) continue;
+    const e = g.get(k) || { key: k, name: t.genre, n: 0 };
+    e.n++;
+    g.set(k, e);
+  }
+  return [...g.values()].sort((a, b) => b.n - a.n || cmp(a.name, b.name));
+}
+function renderEq() {
+  const e = S.settings.eq;
+  const p = $('#page');
+  const t = S.tracks.get(player?.current);
+  const auto = e.mode === 'auto';
+  const shown = auto ? (t ? eqPresetForTrack(t) : e.autoDefault) : e.preset;
+  const gains = shown === PERSO ? e.custom : PRESETS[shown].gains;
+  const bands = BANDS.map((_, i) => {
+    const g = gains[i] || 0;
+    const pct = ((g + MAX_DB) / (2 * MAX_DB) * 100).toFixed(1);
+    return `<div class="band" data-band="${i}" style="--v:${pct}%"><span class="bv">${g > 0 ? '+' : ''}${Math.round(g * 10) / 10}</span><div class="bt"><div class="bz"></div><div class="bf"></div><div class="bk"></div></div><span class="bl">${BAND_LABELS[i]}</span></div>`;
+  }).join('');
+  const presetChips = [...Object.keys(PRESETS), PERSO].map(id => `<button class="pchip${!auto && e.preset === id ? ' on' : ''}" data-act="eq-preset" data-p="${id}">${esc(eqPresetName(id))}</button>`).join('');
+  const opts = (sel, withAuto, autoLabel) => (withAuto ? `<option value="auto" ${!sel || sel === 'auto' ? 'selected' : ''}>${esc(autoLabel)}</option>` : '')
+    + Object.keys(PRESETS).map(id => `<option value="${id}" ${sel === id ? 'selected' : ''}>${esc(PRESETS[id].name)}</option>`).join('')
+    + `<option value="${PERSO}" ${sel === PERSO ? 'selected' : ''}>Personnalisé</option>`;
+  const genres = libraryGenres();
+  const genreRows = genres.map(g => {
+    const guess = presetForGenre(g.name);
+    return `<label class="set-row"><span>${esc(g.name)} <span class="t2">· ${g.n}</span></span><select data-change="eq-genre" data-genre="${esc(g.key)}">${opts(e.genreMap[g.key], true, 'Auto (' + eqPresetName(guess || e.autoDefault) + ')')}</select></label>`;
+  }).join('');
+  const nowLine = t ? `<div class="eq-now">En cours : <b>${esc(t.title)}</b> · ${esc(t.genre || 'genre non renseigné')} → <b>${esc(eqPresetName(shown))}</b></div>` : '';
+  p.innerHTML = `<div class="page-head"><button class="icon-btn" data-act="page-close" aria-label="Retour">${ic('back')}</button><h1>Égaliseur</h1><input type="checkbox" class="switch" data-change="eq-enabled" aria-label="Activer l'égaliseur" ${e.enabled ? 'checked' : ''}></div>
+  <div class="page-body eq${e.enabled ? '' : ' off'}">
+    <div class="eq-wrap">
+      <div class="seg"><button class="${auto ? '' : 'on'}" data-act="eq-mode" data-v="manual">Manuel</button><button class="${auto ? 'on' : ''}" data-act="eq-mode" data-v="auto">Selon le genre</button></div>
+      <div class="eq-card">
+        <div class="eq-head"><b>${esc(eqPresetName(shown))}</b>${!auto && shown === PERSO ? `<button class="link" data-act="eq-reset">Remettre à plat</button>` : ''}</div>
+        <svg class="eq-curve" viewBox="0 0 300 90" preserveAspectRatio="none" aria-hidden="true"><line x1="0" y1="45" x2="300" y2="45" class="zero"/><path class="area"/><path class="line"/></svg>
+        <div class="eq-bands${auto ? ' ro' : ''}">${bands}</div>
+      </div>
+      ${auto ? nowLine + `<div class="settings"><section><h3>Genres de ta bibliothèque</h3>${genreRows || '<div class="set-row"><span class="t2">Aucun genre trouvé dans les tags de tes MP3.</span></div>'}
+        <label class="set-row"><span>Genre absent ou non reconnu</span><select data-change="eq-default">${opts(e.autoDefault, false)}</select></label></section></div>`
+        : `<div class="pchips">${presetChips}</div>${auto ? '' : nowLine}`}
+      <p class="eq-note">L'égaliseur prépare chaque morceau juste avant sa lecture, ce qui ajoute une à deux secondes au démarrage. Un réglage modifié s'applique au morceau en cours en quelques secondes. Si la lecture s'arrête écran verrouillé avec l'égaliseur, désactive-le et dis-le-moi.</p>
+    </div>
+  </div>`;
+  drawEqCurve(gains);
+  if (!auto) setupEqSliders();
+}
+function drawEqCurve(gains) {
+  const svg = $('#page .eq-curve');
+  if (!svg) return;
+  const pts = gains.map((g, i) => [i * 300 / 9, 45 - (g / MAX_DB) * 40]);
+  let d = `M${pts[0][0]},${pts[0][1]}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)], p1 = pts[i], p2 = pts[i + 1], p3 = pts[Math.min(pts.length - 1, i + 2)];
+    const c1 = [p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6];
+    const c2 = [p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6];
+    d += ` C${c1[0].toFixed(1)},${c1[1].toFixed(1)} ${c2[0].toFixed(1)},${c2[1].toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`;
+  }
+  svg.querySelector('.line').setAttribute('d', d);
+  svg.querySelector('.area').setAttribute('d', d + ' L300,45 L0,45 Z');
+}
+function setupEqSliders() {
+  const e = S.settings.eq;
+  for (const band of document.querySelectorAll('#page .band')) {
+    const i = +band.dataset.band;
+    const track = band.querySelector('.bt');
+    let active = false;
+    const set = ev => {
+      const r = track.getBoundingClientRect();
+      const f = Math.max(0, Math.min(1, 1 - (ev.clientY - r.top) / r.height));
+      const g = Math.round((f * 2 * MAX_DB - MAX_DB) * 2) / 2;
+      if (e.preset !== PERSO) { e.custom = (PRESETS[e.preset]?.gains || e.custom).slice(); e.preset = PERSO; }
+      e.custom[i] = g;
+      band.style.setProperty('--v', ((g + MAX_DB) / (2 * MAX_DB) * 100).toFixed(1) + '%');
+      band.querySelector('.bv').textContent = (g > 0 ? '+' : '') + g;
+      drawEqCurve(e.custom);
+    };
+    track.addEventListener('pointerdown', ev => { active = true; track.setPointerCapture(ev.pointerId); band.classList.add('drag'); set(ev); });
+    track.addEventListener('pointermove', ev => { if (active) set(ev); });
+    const end = () => {
+      if (!active) return;
+      active = false;
+      band.classList.remove('drag');
+      const body = $('#page .page-body');
+      const top = body ? body.scrollTop : 0;
+      renderEq();
+      const nb = $('#page .page-body');
+      if (nb) nb.scrollTop = top;
+      eqChanged();
+    };
+    track.addEventListener('pointerup', end);
+    track.addEventListener('pointercancel', end);
   }
 }
 
@@ -718,6 +843,7 @@ function updatePlayerUI() {
   $('#pl-ctx').textContent = player.context || (t.album || '');
   updateFav();
   updateModes();
+  updateEqChip();
   updatePlayState();
   updateTime();
 }
@@ -850,7 +976,39 @@ function setupGestures() {
 }
 
 // ---------- lecture ----------
-async function getBlob(id, { onProgress, signal } = {}) {
+// Originaux gardés en mémoire (quelques morceaux) pour pouvoir ré-égaliser sans re-télécharger.
+const originals = new Map();
+function rememberOriginal(id, blob) {
+  originals.delete(id);
+  originals.set(id, blob);
+  while (originals.size > 4) originals.delete(originals.keys().next().value);
+}
+function eqPresetForTrack(t) {
+  const e = S.settings.eq;
+  const key = norm(t?.genre);
+  if (key && e.genreMap[key] && e.genreMap[key] !== 'auto') return e.genreMap[key];
+  return presetForGenre(t?.genre) || e.autoDefault;
+}
+function eqGainsFor(t) {
+  const e = S.settings.eq;
+  if (!e?.enabled) return null;
+  const pid = e.mode === 'auto' ? eqPresetForTrack(t) : e.preset;
+  const gains = pid === PERSO ? e.custom : PRESETS[pid]?.gains;
+  return gains && !isFlat(gains) ? gains : null;
+}
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('délai dépassé')), ms))]);
+
+async function getBlob(id, opts = {}) {
+  const t = S.tracks.get(id);
+  let blob = originals.get(id);
+  if (!blob) { blob = await getOriginal(id, opts); rememberOriginal(id, blob); }
+  const gains = eqGainsFor(t);
+  if (!gains) return blob;
+  try { return await withTimeout(applyEQ(blob, gains), 30000); }
+  catch (e) { console.warn('Égaliseur ignoré pour ce morceau :', e); return blob; }
+}
+
+async function getOriginal(id, { onProgress, signal } = {}) {
   const t = S.tracks.get(id);
   if (!t) throw new Error('Morceau introuvable');
   if (S.demo) { await new Promise(r => setTimeout(r, 120)); return demoAudio(t); }
@@ -949,6 +1107,7 @@ function setupPlayer() {
   let lastBulkCheck = 0;
   player.addEventListener('track', () => {
     S.counted = false;
+    if (S.page === 'eq' && S.settings.eq.mode === 'auto') renderEq();
     updatePlayerUI();
     highlightCurrent();
     protectUpcoming();
@@ -1243,6 +1402,17 @@ const ACTIONS = {
   repeat: () => { const r = player.cycleRepeat(); toast({ off: 'Répétition désactivée', all: 'Répéter la file', one: 'Répéter le morceau' }[r], 1400); },
   'fav-current': () => { toggleFav(player.current); render({ keep: true }); },
   'queue-open': () => { openQueue(); return 'keep'; },
+  'eq-open': () => openEq(),
+  'eq-mode': el => { S.settings.eq.mode = el.dataset.v; renderEq(); eqChanged(); },
+  'eq-preset': el => {
+    const e = S.settings.eq;
+    if (el.dataset.p === PERSO && e.preset !== PERSO) e.custom = (PRESETS[e.preset]?.gains || e.custom).slice();
+    e.preset = el.dataset.p;
+    if (!e.enabled) { e.enabled = true; toast('Égaliseur activé'); }
+    renderEq();
+    eqChanged();
+  },
+  'eq-reset': () => { S.settings.eq.custom = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; renderEq(); eqChanged(); },
   'queue-jump': el => { player.jumpTo(+el.dataset.i); },
   'queue-remove': el => { player.removeAt(+el.dataset.i); return 'keep'; },
   'queue-clear': () => {
@@ -1330,6 +1500,15 @@ document.addEventListener('change', e => {
   const k = el.dataset.change;
   if (k === 'autocache') S.settings.autoCache = el.checked;
   if (k === 'resume') S.settings.resume = el.checked;
+  if (k === 'eq-enabled') {
+    S.settings.eq.enabled = el.checked;
+    $('#page .page-body.eq')?.classList.toggle('off', !el.checked);
+    toast(el.checked ? 'Égaliseur activé' : 'Égaliseur désactivé', 1400);
+    eqChanged();
+    return;
+  }
+  if (k === 'eq-genre') { S.settings.eq.genreMap[el.dataset.genre] = el.value; renderEq(); eqChanged(); return; }
+  if (k === 'eq-default') { S.settings.eq.autoDefault = el.value; renderEq(); eqChanged(); return; }
   if (k === 'cachelimit') { S.settings.cacheLimitMB = Number(el.value); cache.evict(limitBytes()).then(() => { if (S.page === 'settings') renderSettings(); }).catch(() => {}); }
   saveSettings();
 });
@@ -1382,6 +1561,7 @@ async function init() {
   // Dans un aperçu intégré (iframe), la connexion Google est impossible : on montre la démo.
   if (params.has('demo') || framed || ls.get('menestrel.demo') === '1') {
     S.settings.theme = ls.get('menestrel.theme') || 'light';
+    normalizeEq();
     applyTheme();
     await cache.init().catch(() => {});
     await startDemo();
@@ -1391,6 +1571,7 @@ async function init() {
   const redirect = auth.handleRedirect();
   try {
     S.settings = { ...DEFAULTS, ...(await db.kvGet('settings', {})) };
+    normalizeEq();
     S.user = await db.kvGet('user', null);
   } catch (e) { console.warn(e); }
   applyTheme();

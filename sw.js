@@ -1,10 +1,10 @@
 // Ménestrel — service worker : garde l'appli elle-même sur l'iPhone pour qu'elle s'ouvre sans réseau.
 // (La musique hors ligne est gérée à part, par la page.) Change VERSION à chaque mise en ligne.
-const VERSION = 'menestrel-app-0.1.2';
+const VERSION = 'menestrel-app-0.1.3';
 const SHELL = [
   './', './index.html', './manifest.webmanifest', './css/app.css',
   './js/main.js', './js/auth.js', './js/drive.js', './js/db.js', './js/audiocache.js', './js/library.js',
-  './js/id3.js', './js/player.js', './js/icons.js', './js/demo.js', './js/config.js', './js/store.js',
+  './js/id3.js', './js/player.js', './js/icons.js', './js/demo.js', './js/config.js', './js/store.js', './js/eq.js',
   './icons/favicon.svg', './icons/favicon-app.svg', './icons/seal-menestrel.svg', './icons/favicon-32.png', './icons/seal.svg', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png',
 ];
 

@@ -49,7 +49,7 @@ Cet ID n'est pas un secret : tu peux le coller dans `js/config.js` (constante `G
 
 - **Session Google d'une heure.** C'est la règle de Google pour une appli sans serveur. Ménestrel la renouvelle tout seul à l'ouverture. Pendant l'écoute, avant l'expiration, il télécharge d'avance la suite de la file (environ 1 h 30 de musique), donc la lecture continue. Si une reconnexion est nécessaire, un bandeau « Reconnecter » apparaît.
 - **Écran verrouillé.** Le morceau suivant est toujours préchargé pour que l'enchaînement se fasse sans réseau. Safari a connu des bugs sur ce point selon les versions d'iOS : c'est la première chose à vérifier chez toi (lance un album, verrouille, attends la fin d'un morceau).
-- **Pas d'égaliseur.** Sur iPhone, faire passer le son par le moteur audio du navigateur coupe la lecture quand l'écran est verrouillé.
+- **Égaliseur 10 bandes** (lecteur → Égaliseur, ou Réglages → Son) : préréglages, réglage manuel, ou choix automatique selon le genre inscrit dans le MP3 (modifiable genre par genre). Sur iPhone, un égaliseur « en direct » couperait la lecture écran verrouillé : Ménestrel égalise donc chaque morceau juste avant de le jouer, ce qui ajoute une à deux secondes au démarrage. Les morceaux de plus de 20 minutes sont joués sans égalisation.
 - **Pas d'icône dans CarPlay.** Apple réserve CarPlay aux applis natives.
 - **Formats.** Tous les formats lus par l'iPhone fonctionnent (MP3, M4A, AAC, FLAC, WAV). Les tags sont lus pour les MP3. Pour les autres, titre, artiste et album sont déduits du nom du fichier et des dossiers (`Artiste/Album/01 - Titre.mp3`).
 - **Mise à jour de l'appli.** Après une modification des fichiers, change `VERSION` en haut de `sw.js` pour que l'iPhone récupère la nouvelle version (au deuxième lancement).
@@ -66,6 +66,7 @@ Cet ID n'est pas un secret : tu peux le coller dans `js/config.js` (constante `G
 | `js/id3.js` | Lecture des tags ID3 et de la durée MP3 |
 | `js/drive.js`, `js/auth.js` | API Google Drive et connexion Google |
 | `js/db.js`, `js/audiocache.js`, `js/store.js` | Stockage local (bibliothèque, musique hors ligne, réglages) |
+| `js/eq.js` | Égaliseur (préréglages, genres, rendu du morceau égalisé) |
 | `js/demo.js` | Mode démo (artistes inventés, mélodies synthétisées) |
 | `js/config.js` | ID client Google et version |
 | `sw.js`, `manifest.webmanifest`, `icons/` | Installation sur l'écran d'accueil |
