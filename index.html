@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="fr" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Ménestrel</title>
+<meta name="claude:search" content="Ménestrel est un lecteur de musique installable sur iPhone qui lit des MP3 rangés sur Google Drive, façon baladeur. On y parcourt albums, artistes, morceaux, dossiers et listes, avec un lecteur plein écran, une file d'attente, une minuterie et l'écoute hors ligne. Interface claire ou sombre aux tons encre et cuivre. Cet aperçu montre le mode démo avec une bibliothèque fictive.">
+<meta name="description" content="Lecteur de musique pour tes MP3 rangés sur Google Drive">
+<meta name="theme-color" content="#F7F3EC" id="meta-theme">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Ménestrel">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="icons/favicon.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="css/app.css">
+<script>
+  (function () {
+    try {
+      var t = localStorage.getItem('menestrel.theme') || 'light';
+      if (t === 'system') t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', t);
+    } catch (e) {}
+  })();
+</script>
+</head>
+<body>
+<div id="onboard" class="onboard" hidden></div>
+
+<div id="app" hidden>
+  <header class="top">
+    <button class="icon-btn" id="hdr-back" data-act="back" hidden aria-label="Retour"><span data-ic="back"></span></button>
+    <img class="logo" id="hdr-logo" src="icons/favicon.svg" alt="Anamnesis · CSC" width="34" height="34">
+    <h1 id="hdr-title">Albums</h1>
+    <button class="icon-btn" data-act="search-open" aria-label="Rechercher"><span data-ic="search"></span></button>
+    <button class="icon-btn" data-act="settings-open" aria-label="Réglages"><span data-ic="settings"></span></button>
+  </header>
+  <div id="banner"></div>
+  <main id="view"></main>
+  <div id="mini" hidden data-act="player-open">
+    <div class="mini-prog"><i id="mini-bar"></i></div>
+    <div class="mini-cover cv" id="mini-cover"></div>
+    <div class="mini-meta"><div class="t1" id="mini-title"></div><div class="t2" id="mini-sub"></div></div>
+    <button class="icon-btn" data-act="toggle" id="mini-toggle" aria-label="Lecture / pause"><span data-ic="play"></span></button>
+    <button class="icon-btn" data-act="next" aria-label="Morceau suivant"><span data-ic="next"></span></button>
+  </div>
+  <nav class="tabs">
+    <button data-act="tab" data-tab="albums"><span data-ic="album"></span><b>Albums</b></button>
+    <button data-act="tab" data-tab="artists"><span data-ic="artist"></span><b>Artistes</b></button>
+    <button data-act="tab" data-tab="songs"><span data-ic="songs"></span><b>Morceaux</b></button>
+    <button data-act="tab" data-tab="folders"><span data-ic="folder"></span><b>Dossiers</b></button>
+    <button data-act="tab" data-tab="lists"><span data-ic="lists"></span><b>Listes</b></button>
+  </nav>
+</div>
+
+<section id="player" class="player" aria-hidden="true">
+  <div class="pl-bg" id="pl-bg"></div>
+  <div class="pl-top">
+    <button class="icon-btn" data-act="player-close" aria-label="Fermer le lecteur"><span data-ic="down"></span></button>
+    <div class="pl-ctx"><small>En cours</small><span id="pl-ctx"></span></div>
+    <button class="icon-btn" data-act="player-menu" aria-label="Options du morceau"><span data-ic="more"></span></button>
+  </div>
+  <div class="pl-cover-wrap"><div class="pl-cover cv" id="pl-cover"></div></div>
+  <div class="pl-info">
+    <div class="pl-text"><div class="pl-title" id="pl-title"></div><div class="pl-sub" id="pl-sub"></div></div>
+    <button class="icon-btn fav" data-act="fav-current" id="pl-fav" aria-label="Favori"><span data-ic="heartO"></span></button>
+  </div>
+  <div class="pl-seek">
+    <div class="seekbar" id="seekbar" role="slider" aria-label="Position dans le morceau"><div class="sb-track"><div class="sb-fill"></div><div class="sb-thumb"></div></div></div>
+    <div class="pl-times"><span id="t-cur">0:00</span><span id="t-load"></span><span id="t-dur">0:00</span></div>
+  </div>
+  <div class="pl-ctrls">
+    <button class="icon-btn mode" data-act="shuffle" id="b-shuffle" aria-label="Lecture aléatoire"><span data-ic="shuffle"></span></button>
+    <button class="icon-btn big" data-act="prev" aria-label="Morceau précédent"><span data-ic="prev"></span></button>
+    <button class="play-big" data-act="toggle" id="b-play" aria-label="Lecture / pause"><span data-ic="play"></span></button>
+    <button class="icon-btn big" data-act="next" aria-label="Morceau suivant"><span data-ic="next"></span></button>
+    <button class="icon-btn mode" data-act="repeat" id="b-repeat" aria-label="Répétition"><span data-ic="repeat"></span></button>
+  </div>
+  <div class="pl-bottom">
+    <button class="chip" data-act="sleep-open" id="b-sleep"><span data-ic="timer"></span><b id="sleep-label">Minuterie</b></button>
+    <button class="chip" data-act="queue-open"><span data-ic="queue"></span><b>File d'attente</b></button>
+  </div>
+</section>
+
+<section id="page" class="page" hidden></section>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<audio id="audio" preload="auto" playsinline></audio>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
