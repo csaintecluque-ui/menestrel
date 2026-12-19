@@ -687,7 +687,7 @@ function showOnboard(kind) {
       <button class="btn wide" data-act="login">${ic('library')}<span>Se connecter à Google Drive</span></button>${demo}
       ${auth.clientIdFromConfig() ? '' : '<button class="link" data-act="reset-clientid">Changer l\'ID client</button>'}`;
   }
-  ob.innerHTML = `<div class="ob-inner"><img src="icons/seal.svg" class="ob-seal" alt="Anamnesis · CSC" width="132" height="132"><h1>Ménestrel</h1><div class="ob-tag">Lecteur MP3 · Google Drive</div>${body}<div class="ob-foot">Anamnesis · CSC — v${APP_VERSION}</div></div>`;
+  ob.innerHTML = `<div class="ob-inner"><img src="icons/seal-menestrel.svg" class="ob-seal" alt="Ménestrel · Anamnesis" width="132" height="132"><h1>Ménestrel</h1><div class="ob-tag">Lecteur MP3 · Google Drive</div>${body}<div class="ob-foot">Anamnesis · CSC — v${APP_VERSION}</div></div>`;
 }
 function showApp() {
   $('#onboard').hidden = true;
