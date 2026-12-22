@@ -5,25 +5,19 @@
 import * as drive from './drive.js';
 import { db } from './db.js';
 import { id3v2Size, parseID3v2, parseID3v1, mpegInfo, guessFromPath } from './id3.js';
+import { albumKey } from './names.js';
 
 const AUDIO_EXT = /\.(mp3|m4a|aac|flac|wav|aiff?|ogg|opus)$/i;
 const IMG_EXT = /\.(jpe?g|png|webp)$/i;
 const COVER_NAMES = ['cover', 'folder', 'front', 'pochette', 'jaquette', 'album'];
 const MAX_TAG = 4 * 1024 * 1024;
 
-export const norm = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
 export const isAudio = f => f.mimeType !== drive.FOLDER && ((f.mimeType || '').startsWith('audio/') || AUDIO_EXT.test(f.name || ''));
 
 export function mimeFor(name, fallback) {
   const ext = (String(name).match(/\.([^.]+)$/) || [])[1]?.toLowerCase();
   return ({ mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac', flac: 'audio/flac', wav: 'audio/wav', aif: 'audio/aiff', aiff: 'audio/aiff', ogg: 'audio/ogg', opus: 'audio/ogg' })[ext]
     || (fallback && fallback.startsWith('audio/') ? fallback : 'audio/mpeg');
-}
-
-/** Clé d'album : même album + même artiste d'album, ou à défaut même dossier (compilations sans tag). */
-export function albumKey(t) {
-  const alb = norm(t.album) || '~';
-  return 'alb:' + alb + '|' + (t.albumArtist ? norm(t.albumArtist) : 'dir:' + t.folderId);
 }
 
 function coverScore(name) {

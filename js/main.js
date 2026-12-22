@@ -3,7 +3,9 @@ import * as auth from './auth.js';
 import * as drive from './drive.js';
 import { db } from './db.js';
 import * as cache from './audiocache.js';
-import { scanLibrary, norm, albumKey } from './library.js';
+import { scanLibrary } from './library.js';
+import { norm, albumKey, effectiveTrack, addAlias, albumArtistOf, bestSpelling, splitFeat, FIELDS, UNKNOWN_ARTIST, VARIOUS, NO_ALBUM } from './names.js';
+import { findSuggestions, guessAlbumArtist, strongKey } from './tidy.js';
 import { Player } from './player.js';
 import { ic, hydrateIcons } from './icons.js';
 import { buildDemo, demoCovers, demoAudio } from './demo.js';
@@ -54,7 +56,15 @@ function normalizeEq() {
 const S = {
   demo: false,
   settings: { ...DEFAULTS },
-  tracks: new Map(),
+  raw: new Map(),       // morceaux tels que lus dans les fichiers
+  tracks: new Map(),    // morceaux tels qu'affichés (corrections appliquées)
+  edits: {},            // corrections à la main : id -> { champ: valeur, hidden: id du morceau gardé }
+  aliases: {},          // artistes réunis : nom normalisé -> nom affiché
+  ignored: new Set(),   // rapprochements écartés
+  tidy: null,
+  tidyKeep: {},
+  undo: null,
+  editing: null,
   folders: new Map(),
   coverUrls: new Map(),
   playlists: [],
@@ -106,32 +116,51 @@ function setCover(key, c) {
 const coverOf = t => (t?.coverKey && S.coverUrls.get(t.coverKey)) || null;
 const trackOrder = (a, b) => (a.disc || 1) - (b.disc || 1) || (a.track || 999) - (b.track || 999) || cmp(a.title, b.title);
 
+/** Recalcule les morceaux affichés à partir des tags d'origine et des corrections. */
+function applyCorrections(ids) {
+  if (!ids) S.tracks = new Map();
+  for (const id of ids || S.raw.keys()) {
+    const r = S.raw.get(id);
+    if (r) S.tracks.set(id, effectiveTrack(r, S.edits[id], S.aliases));
+  }
+}
+/** Copie masquée : seulement si le morceau gardé à sa place existe toujours. */
+function isHidden(id) {
+  const keep = S.edits[id]?.hidden;
+  return !!keep && keep !== id && S.raw.has(keep) && !S.edits[keep]?.hidden;
+}
+
 function rebuildIndex() {
   const albums = new Map(), artists = new Map(), folderTracks = new Map(), folderKids = new Map(), search = new Map();
+  const visible = [];
   for (const t of S.tracks.values()) {
-    const key = albumKey(t);
-    let A = albums.get(key);
-    if (!A) { A = { key, name: t.album || 'Sans album', albumArtist: t.albumArtist || '', artists: new Map(), year: null, ids: [], coverKey: null, duration: 0 }; albums.set(key, A); }
-    A.ids.push(t.id);
-    A.duration += t.duration || 0;
-    const ar = t.artist || 'Artiste inconnu';
-    A.artists.set(ar, (A.artists.get(ar) || 0) + 1);
-    if (!A.year && t.year) A.year = t.year;
-    if (!A.coverKey && t.coverKey && S.coverUrls.has(t.coverKey)) A.coverKey = t.coverKey;
     if (!folderTracks.has(t.folderId)) folderTracks.set(t.folderId, []);
     folderTracks.get(t.folderId).push(t.id);
+    if (isHidden(t.id)) continue;
+    visible.push(t);
+    const key = albumKey(t);
+    let A = albums.get(key);
+    if (!A) { A = { key, name: t.album || NO_ALBUM, spell: new Map(), year: null, ids: [], coverKey: null, duration: 0 }; albums.set(key, A); }
+    A.ids.push(t.id);
+    A.duration += t.duration || 0;
+    if (t.album) A.spell.set(t.album, (A.spell.get(t.album) || 0) + 1);
+    if (!A.year && t.year) A.year = t.year;
+    if (!A.coverKey && t.coverKey && S.coverUrls.has(t.coverKey)) A.coverKey = t.coverKey;
     search.set(t.id, norm(`${t.title} ${t.artist} ${t.album} ${t.albumArtist}`));
   }
   for (const A of albums.values()) {
-    A.artist = A.albumArtist || (A.artists.size === 1 ? [...A.artists.keys()][0] : 'Artistes divers');
+    if (A.spell.size > 1) A.name = bestSpelling(A.spell);
+    A.artist = albumArtistOf(A.ids.map(id => S.tracks.get(id)));
     A.ids.sort((x, y) => trackOrder(S.tracks.get(x), S.tracks.get(y)));
     const rk = norm(A.artist);
     let R = artists.get(rk);
-    if (!R) { R = { key: rk, name: A.artist, albums: [], ids: [], coverKey: null }; artists.set(rk, R); }
+    if (!R) { R = { key: rk, name: A.artist, spell: new Map(), albums: [], ids: [], coverKey: null }; artists.set(rk, R); }
+    R.spell.set(A.artist, (R.spell.get(A.artist) || 0) + A.ids.length);
     R.albums.push(A.key);
     R.ids.push(...A.ids);
   }
   for (const R of artists.values()) {
+    if (R.spell.size > 1) R.name = bestSpelling(R.spell);
     R.albums.sort((x, y) => (albums.get(x).year || 9999) - (albums.get(y).year || 9999) || cmp(albums.get(x).name, albums.get(y).name));
     R.coverKey = R.albums.map(k => albums.get(k).coverKey).find(Boolean) || null;
   }
@@ -146,7 +175,7 @@ function rebuildIndex() {
     albums, artists, folderTracks, folderKids, search,
     albumList: [...albums.values()].sort((a, b) => cmp(a.name, b.name) || cmp(a.artist, b.artist)),
     artistList: [...artists.values()].sort((a, b) => cmp(a.name, b.name)),
-    songList: [...S.tracks.values()].sort((a, b) => cmp(a.title, b.title) || cmp(a.artist, b.artist)).map(t => t.id),
+    songList: visible.sort((a, b) => cmp(a.title, b.title) || cmp(a.artist, b.artist)).map(t => t.id),
   };
   folderCountMemo.clear();
 }
@@ -166,22 +195,29 @@ function folderIdsDeep(id) {
 }
 
 async function loadLibrary() {
-  const [tracks, folders, covers, playlists, fav, plays] = await Promise.all([
+  const [tracks, folders, covers, playlists, fav, plays, edits, aliases, ignored] = await Promise.all([
     db.getAll('tracks'), db.getAll('folders'), db.getAll('covers'), db.getAll('playlists'),
-    db.kvGet('favorites', []), db.kvGet('plays', {}),
+    db.kvGet('favorites', []), db.kvGet('plays', {}), db.kvGet('edits', {}), db.kvGet('aliases', {}), db.kvGet('ignored', []),
   ]);
-  S.tracks = new Map(tracks.map(t => [t.id, t]));
+  S.edits = edits || {};
+  S.aliases = aliases || {};
+  S.ignored = new Set(ignored || []);
+  S.raw = new Map(tracks.map(t => [t.id, t]));
+  applyCorrections();
   S.folders = new Map(folders.map(f => [f.id, f]));
   for (const c of covers) setCover(c.key, c);
   S.playlists = playlists.sort((a, b) => a.created - b.created);
   S.favorites = new Set(fav || []);
   S.plays = plays || {};
   rebuildIndex();
+  checkNamesSoon();
 }
 
 async function loadDemo() {
   const d = buildDemo();
-  S.tracks = new Map(d.tracks.map(t => [t.id, t]));
+  S.raw = new Map(d.tracks.map(t => [t.id, t]));
+  S.edits = {}; S.aliases = {}; S.ignored = new Set(); S.tidy = null;
+  applyCorrections();
   S.folders = new Map(d.folders.map(f => [f.id, f]));
   S.playlists = [{ id: 'pl-demo', name: 'Pour la route', ids: d.tracks.filter((_, i) => i % 3 === 0).map(t => t.id), created: Date.now(), updated: Date.now() }];
   S.favorites = new Set(d.tracks.filter((_, i) => i % 7 === 2).map(t => t.id));
@@ -199,7 +235,7 @@ async function loadDemo() {
 function playlistIds(id) {
   const ok = x => S.tracks.has(x);
   if (id === 'auto:fav') return S.idx.songList.filter(x => S.favorites.has(x));
-  if (id === 'auto:recent') return [...S.tracks.values()].sort((a, b) => (b.added || 0) - (a.added || 0)).slice(0, 100).map(t => t.id);
+  if (id === 'auto:recent') return [...S.tracks.values()].filter(t => !isHidden(t.id)).sort((a, b) => (b.added || 0) - (a.added || 0)).slice(0, 100).map(t => t.id);
   if (id === 'auto:top') return Object.entries(S.plays).filter(([k, v]) => ok(k) && v.n > 0).sort((a, b) => b[1].n - a[1].n || b[1].last - a[1].last).slice(0, 100).map(([k]) => k);
   if (id === 'auto:offline') return S.idx.songList.filter(x => cache.isPinned(x));
   const pl = S.playlists.find(p => p.id === id);
@@ -264,18 +300,21 @@ function emptyLibrary() {
   return `<div class="empty">${ic('note')}<h2>Aucun morceau trouvé</h2><p>Dans « ${esc(S.settings.rootName)} ». Vérifie le dossier choisi ou relance l'analyse.</p><button class="btn" data-act="rescan">Analyser</button> <button class="btn ghost" data-act="pick-folder">Changer de dossier</button></div>`;
 }
 
+const editLink = (act, key, label) => `<button class="edit-link" data-act="${act}" data-key="${esc(key)}">${ic('edit')}<span>${esc(label)}</span></button>`;
+const tidyButton = () => (S.tidy?.total ? `<button class="btn sm" data-act="tidy-open">${ic('merge')}<span>${S.tidy.total} à vérifier</span></button>` : '');
+
 // ---------- vues ----------
 function viewAlbums() {
   const L = S.idx.albumList;
   if (!L.length) return emptyLibrary();
-  return `<div class="sec-head"><span>${plural(L.length, 'album', 'albums')}</span><span class="spacer"></span><button class="btn sm ghost" data-act="shuffle-all">${ic('shuffle')}<span>Tout en aléatoire</span></button></div>
+  return `<div class="sec-head"><span>${plural(L.length, 'album', 'albums')}</span><span class="spacer"></span>${tidyButton()}<button class="btn sm ghost" data-act="shuffle-all">${ic('shuffle')}<span>${S.tidy?.total ? 'Aléatoire' : 'Tout en aléatoire'}</span></button></div>
   <div class="grid">${L.map(A => `<button class="card" data-act="open-album" data-key="${esc(A.key)}">${coverHTML(A.coverKey, A.name, 'sq', 'full')}<div class="c1">${esc(A.name)}</div><div class="c2">${esc(A.artist)}</div></button>`).join('')}</div>`;
 }
 
 function viewArtists() {
   const L = S.idx.artistList;
   if (!L.length) return emptyLibrary();
-  return `<div class="sec-head"><span>${plural(L.length, 'artiste', 'artistes')}</span></div><div class="list">${L.map(R => `<div class="row" data-act="open-artist" data-key="${esc(R.key)}">${coverHTML(R.coverKey, R.name, 'th round')}<div class="meta"><div class="t1">${esc(R.name)}</div><div class="t2">${plural(R.albums.length, 'album', 'albums')} · ${plural(R.ids.length, 'morceau', 'morceaux')}</div></div>${ic('chevron', 'chev')}</div>`).join('')}</div>`;
+  return `<div class="sec-head"><span>${plural(L.length, 'artiste', 'artistes')}</span><span class="spacer"></span>${tidyButton()}</div><div class="list">${L.map(R => `<div class="row" data-act="open-artist" data-key="${esc(R.key)}">${coverHTML(R.coverKey, R.name, 'th round')}<div class="meta"><div class="t1">${esc(R.name)}</div><div class="t2">${plural(R.albums.length, 'album', 'albums')} · ${plural(R.ids.length, 'morceau', 'morceaux')}</div></div>${ic('chevron', 'chev')}</div>`).join('')}</div>`;
 }
 
 function viewSongs() {
@@ -317,7 +356,7 @@ function viewAlbum(key) {
   if (!A) return `<div class="empty small"><p>Album introuvable.</p></div>`;
   const ctx = 'album:' + key;
   const meta = [A.year, plural(A.ids.length, 'morceau', 'morceaux'), fmtTotal(A.duration)].filter(Boolean).join(' · ');
-  return `<div class="hero">${coverHTML(A.coverKey, A.name, 'hero-cv', 'full')}<div class="hero-meta"><h2>${esc(A.name)}</h2><button class="link" data-act="open-artist" data-key="${esc(norm(A.artist))}">${esc(A.artist)}</button><div class="t2">${esc(meta)}</div></div></div>
+  return `<div class="hero">${coverHTML(A.coverKey, A.name, 'hero-cv', 'full')}<div class="hero-meta"><h2>${esc(A.name)}</h2><button class="link" data-act="open-artist" data-key="${esc(norm(A.artist))}">${esc(A.artist)}</button><div class="t2">${esc(meta)}</div>${editLink('edit-album', A.key, A.artist === UNKNOWN_ARTIST ? "Renseigner l'artiste" : 'Modifier')}</div></div>
   ${actionBar(ctx, A.ids, A.name)}<div class="list">${rows(A.ids, ctx, { numbered: true, albumArtist: A.artist, label: A.name })}</div>`;
 }
 
@@ -325,7 +364,7 @@ function viewArtist(key) {
   const R = S.idx.artists.get(key);
   if (!R) return `<div class="empty small"><p>Artiste introuvable.</p></div>`;
   const albums = R.albums.map(k => S.idx.albums.get(k));
-  return `<div class="hero artist">${coverHTML(R.coverKey, R.name, 'hero-cv round', 'full')}<div class="hero-meta"><h2>${esc(R.name)}</h2><div class="t2">${plural(albums.length, 'album', 'albums')} · ${plural(R.ids.length, 'morceau', 'morceaux')}</div></div></div>
+  return `<div class="hero artist">${coverHTML(R.coverKey, R.name, 'hero-cv round', 'full')}<div class="hero-meta"><h2>${esc(R.name)}</h2><div class="t2">${plural(albums.length, 'album', 'albums')} · ${plural(R.ids.length, 'morceau', 'morceaux')}</div>${R.name === UNKNOWN_ARTIST ? `<button class="edit-link" data-act="tidy-open">${ic('edit')}<span>Renseigner les artistes</span></button>` : R.name === VARIOUS ? '' : editLink('edit-artist', R.key, 'Modifier le nom')}</div></div>
   ${actionBar('artist:' + key, R.ids, R.name)}
   <div class="grid">${albums.map(A => `<button class="card" data-act="open-album" data-key="${esc(A.key)}">${coverHTML(A.coverKey, A.name, 'sq', 'full')}<div class="c1">${esc(A.name)}</div><div class="c2">${A.year || ''}</div></button>`).join('')}</div>`;
 }
@@ -419,12 +458,14 @@ function renderBanner() {
 }
 const renderBannerSoon = throttle(renderBanner, 400);
 
-function toast(msg, ms = 2800) {
+function toast(msg, ms = 2800, action = null) {
   const el = $('#toast');
   el.textContent = msg;
+  if (action) el.insertAdjacentHTML('beforeend', `<button data-act="${action.act}">${esc(action.label)}</button>`);
+  el.classList.toggle('has-act', !!action);
   el.classList.add('show');
   clearTimeout(toast.t);
-  toast.t = setTimeout(() => el.classList.remove('show'), ms);
+  toast.t = setTimeout(() => el.classList.remove('show', 'has-act'), ms);
 }
 
 // ---------- fenêtres du bas (menus) ----------
@@ -489,6 +530,7 @@ function openTrackMenu(id, ctx) {
   html += item('goto-album', 'album', "Aller à l'album", d);
   html += item('goto-artist', 'artist', "Aller à l'artiste", d);
   if (userPl) html += item('pl-remove-track', 'trash', 'Retirer de cette liste', `${d} data-pl="${esc(plId)}"`);
+  html += item('edit-track', 'edit', 'Modifier les informations', d);
   html += item('track-info', 'info', 'Informations', d);
   sheet(html);
 }
@@ -504,6 +546,11 @@ function openCtxMenu(ctx) {
     html += item('ctx-pl', 'lists', 'Ajouter à une liste…', d);
   }
   if (!S.demo && ids.length) html += ids.every(id => cache.isPinned(id)) ? item('ctx-unpin', 'downloaded', 'Retirer du hors-ligne', d) : item('pin-ctx', 'download', `Télécharger (${plural(ids.length, 'morceau', 'morceaux')})`, d);
+  if (ctx.startsWith('album:')) html += item('edit-album', 'edit', "Modifier l'album", `data-key="${esc(ctx.slice(6))}"`);
+  if (ctx.startsWith('artist:')) {
+    const R = S.idx.artists.get(ctx.slice(7));
+    if (R && R.name !== UNKNOWN_ARTIST && R.name !== VARIOUS) html += item('edit-artist', 'edit', "Modifier le nom de l'artiste", `data-key="${esc(R.key)}"`);
+  }
   const plId = ctx.startsWith('pl:') ? ctx.slice(3) : null;
   if (plId && S.playlists.some(p => p.id === plId)) {
     html += item('pl-rename', 'edit', 'Renommer la liste', `data-pl="${esc(plId)}"`);
@@ -581,12 +628,12 @@ function closePage() {
   setTimeout(() => { if (!S.page) { p.hidden = true; p.innerHTML = ''; } }, 220);
 }
 
-function openSearch() {
+function openSearch(initial = '') {
   const p = $('#page');
   p.innerHTML = `<div class="page-head"><div class="search-box">${ic('search')}<input id="q" type="search" placeholder="Artiste, album, titre…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search"></div><button class="link" data-act="page-close">Annuler</button></div><div class="page-body" id="search-res"><div class="empty small"><p>Cherche parmi ${plural(S.tracks.size, 'morceau', 'morceaux')}.</p></div></div>`;
   showPage('search');
   const q = $('#q');
-  q.focus();
+  if (typeof initial === 'string' && initial) { q.value = initial; renderSearch(initial); } else q.focus();
   let timer;
   q.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => renderSearch(q.value), 120); });
 }
@@ -630,6 +677,10 @@ function renderSettings() {
       <div class="set-row"><span>${plural(S.tracks.size, 'morceau', 'morceaux')} · ${plural(S.idx.albumList.length, 'album', 'albums')} · ${plural(S.idx.artistList.length, 'artiste', 'artistes')}</span></div>
       <div class="set-row"><span class="t2">Dernière analyse : ${esc(lastScan)}</span><button class="btn sm" data-act="rescan" ${S.scan ? 'disabled' : ''}>${S.scan ? 'En cours…' : 'Analyser'}</button></div>
     </section>`}
+    <section><h3>Noms et doublons</h3>
+      <div class="set-row" data-act="tidy-open" role="button"><span>Vérifier les artistes, albums et doublons</span><span class="t2">${S.tidy ? S.tidy.total || 'tout est bon' : '…'} ›</span></div>
+      ${correctionsSummary()}
+    </section>
     <section><h3>Apparence</h3><div class="seg">${seg('light', 'Clair')}${seg('dark', 'Sombre')}${seg('system', 'Système')}</div></section>
     ${S.demo ? '' : `<section><h3>Hors ligne</h3>
       <label class="set-row"><span>Garder les morceaux écoutés sur l'iPhone</span><input type="checkbox" class="switch" data-change="autocache" ${S.settings.autoCache ? 'checked' : ''}></label>
@@ -682,8 +733,11 @@ async function renderPicker() {
 // ---------- égaliseur ----------
 const eqPresetName = id => (id === PERSO ? 'Personnalisé' : PRESETS[id]?.name || 'Plat');
 let eqApplyTimer = null;
+// Avec l'égaliseur, chaque morceau préparé prend beaucoup de mémoire : on en garde moins d'avance.
+function setPrefetchDepth() { if (player) player.prefetchDepth = S.settings.eq?.enabled ? 2 : 3; }
 function eqChanged() {
   saveSettings();
+  setPrefetchDepth();
   updateEqChip();
   clearTimeout(eqApplyTimer);
   eqApplyTimer = setTimeout(() => player.reprocess(), 700);
@@ -1144,7 +1198,8 @@ function setupPlayer() {
     const d = e.detail.duration;
     if (t && Number.isFinite(d) && d > 0 && Math.abs((t.duration || 0) - d) > 1.5) {
       t.duration = Math.round(d * 10) / 10;
-      persist(() => db.put('tracks', t));
+      const r = S.raw.get(t.id);
+      if (r) { r.duration = t.duration; persist(() => db.put('tracks', r)); }
     }
     updateTime();
   });
@@ -1265,17 +1320,19 @@ async function startScan() {
     const res = await scanLibrary({
       rootId: S.settings.rootId,
       rootName: S.settings.rootName,
-      existing: S.tracks,
+      existing: S.raw,
       hasCover: k => S.coverUrls.has(k),
       onProgress: p => { S.scan = p; renderBannerSoon(); },
       onUpdate: ({ tracks, folders, full }) => {
         if (full) {
-          S.tracks = new Map(tracks.map(t => [t.id, t]));
+          S.raw = new Map(tracks.map(t => [t.id, t]));
+          applyCorrections();
           S.folders = new Map(folders.map(f => [f.id, f]));
           rebuildIndex();
           render({ keep: true });
         } else {
-          for (const t of tracks) S.tracks.set(t.id, t);
+          for (const t of tracks) S.raw.set(t.id, t);
+          applyCorrections(tracks.map(t => t.id));
           rebuildIndexSoon();
         }
       },
@@ -1283,7 +1340,12 @@ async function startScan() {
     });
     S.settings.lastScan = Date.now();
     saveSettings();
-    toast(`Bibliothèque à jour : ${plural(res.total, 'morceau', 'morceaux')}`);
+    applyCorrections();
+    rebuildIndex();
+    checkNames();
+    const n = S.tidy.total;
+    if (n) toast(`${plural(res.total, 'morceau', 'morceaux')} · ${plural(n, 'nom ou doublon', 'noms ou doublons')} à vérifier`, 6000, { act: 'tidy-open', label: 'Voir' });
+    else toast(`Bibliothèque à jour : ${plural(res.total, 'morceau', 'morceaux')}`);
   } catch (e) {
     if (e instanceof drive.AuthError) needAuth();
     else toast('Analyse interrompue : ' + (e?.message || e));
@@ -1309,8 +1371,442 @@ async function loadUser() {
   }
 }
 
+// ---------- corrections : application et annulation ----------
+function checkNames() {
+  S.tidy = findSuggestions({ idx: S.idx, tracks: S.tracks, folders: S.folders, ignored: S.ignored, rootId: rootFolderId() });
+}
+function checkNamesSoon() {
+  setTimeout(() => {
+    if (S.scan || S.tidy) return;
+    checkNames();
+    if (S.tidy.total) render({ keep: true });
+    if (S.page === 'settings') renderSettings();
+  }, 900);
+}
+async function saveCorrections() {
+  await db.kvSet('edits', S.edits);
+  await db.kvSet('aliases', S.aliases);
+  await db.kvSet('ignored', [...S.ignored]);
+}
+const correctionsSnapshot = () => JSON.stringify({ edits: S.edits, aliases: S.aliases, ignored: [...S.ignored] });
+
+/** Un morceau repère par page ouverte, pour rester sur le bon album ou artiste s'il change de nom. */
+function navAnchors(touched = new Set()) {
+  return S.nav.map(e => {
+    const ids = e.v === 'album' ? S.idx.albums.get(e.key)?.ids : e.v === 'artist' ? S.idx.artists.get(e.key)?.ids : null;
+    return ids ? ids.find(id => !touched.has(id)) ?? ids[0] : null;
+  });
+}
+/** Une copie masquée renvoie vers le morceau gardé à sa place. */
+const shownTrack = id => S.tracks.get(isHidden(id) ? S.edits[id].hidden : id);
+function refreshLibrary(anchors) {
+  applyCorrections();
+  rebuildIndex();
+  S.nav.forEach((e, i) => {
+    const t = anchors[i] && shownTrack(anchors[i]);
+    if (!t) return;
+    const key = albumKey(t);
+    if (e.v === 'album') e.key = key;
+    if (e.v === 'artist') e.key = norm(S.idx.albums.get(key)?.artist);
+  });
+  persist(saveCorrections);
+  checkNames();
+  render({ keep: true });
+  if (S.page === 'tidy') renderTidy();
+  updatePlayerUI();
+  player.refreshMetadata();
+  highlightCurrent();
+}
+function changeLibrary(fn, { touched, message = 'Enregistré' } = {}) {
+  const before = correctionsSnapshot();
+  const anchors = navAnchors(touched);
+  fn();
+  if (correctionsSnapshot() === before) return false;
+  S.undo = before;
+  refreshLibrary(anchors);
+  toast(message, 6000, { act: 'undo', label: 'Annuler' });
+  return true;
+}
+function restoreCorrections(json) {
+  const c = JSON.parse(json);
+  S.edits = c.edits; S.aliases = c.aliases; S.ignored = new Set(c.ignored);
+}
+function undoLast() {
+  if (!S.undo) return;
+  const anchors = navAnchors();
+  restoreCorrections(S.undo);
+  S.undo = null;
+  refreshLibrary(anchors);
+  toast('Annulé', 1600);
+}
+/** Enregistre une correction ; une valeur identique au tag d'origine efface la correction. */
+function setEdit(id, patch) {
+  const raw = S.raw.get(id);
+  if (!raw) return;
+  const e = { ...S.edits[id], ...patch };
+  for (const k of Object.keys(e)) if (e[k] === undefined || (FIELDS.includes(k) && (e[k] ?? '') === (raw[k] ?? ''))) delete e[k];
+  if (Object.keys(e).length) S.edits[id] = e; else delete S.edits[id];
+}
+
+// ---------- page « Modifier » ----------
+const common = (ids, k) => { const s = new Set(ids.map(id => S.tracks.get(id)[k] ?? '')); return s.size === 1 ? [...s][0] : null; };
+const hasEdits = ids => ids.some(id => S.edits[id] && FIELDS.some(k => Object.hasOwn(S.edits[id], k)));
+
+function openEdit(type, key) {
+  let ids, title, fields, head, note = '', guesses = [], canReset;
+  const field = (name, label, value, o = {}) => `<label class="field"><span>${label}</span><input name="${name}" value="${esc(value ?? '')}" placeholder="${esc(o.ph || '')}" ${o.num ? 'inputmode="numeric" pattern="[0-9]*" maxlength="4"' : 'autocapitalize="words"'} ${o.sug ? `data-sug="${o.sug}"` : ''} autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="done"></label>${o.sug ? `<div class="pchips sug" data-for="${name}"></div>` : ''}`;
+  if (type === 'album') {
+    const A = S.idx.albums.get(key);
+    if (!A) return;
+    ids = A.ids;
+    title = "Modifier l'album";
+    head = coverHTML(A.coverKey, A.name, 'th') + `<div class="meta"><div class="t1">${esc(A.name)}</div><div class="t2">${plural(ids.length, 'morceau', 'morceaux')} · dossier « ${esc(S.folders.get(S.tracks.get(ids[0]).folderId)?.name || '')} »</div></div>`;
+    const artist = A.artist === UNKNOWN_ARTIST ? '' : A.artist;
+    const year = common(ids, 'year'), genre = common(ids, 'genre');
+    if (!artist) guesses = S.tidy?.unknown.find(u => u.key === key)?.guesses || guessAlbumArtist(A, S.tracks, S.folders, new Map(S.idx.artistList.map(R => [strongKey(R.name), R.name])), rootFolderId());
+    const others = ids.filter(id => { const a = splitFeat(S.tracks.get(id).artist).main; return a && norm(a) !== norm(artist); }).length;
+    fields = field('album', "Titre de l'album", A.name === NO_ALBUM ? '' : A.name, { sug: 'album' }) + field('artist', 'Artiste', artist, { sug: 'artist', ph: UNKNOWN_ARTIST })
+      + `<div class="field-2">${field('year', 'Année', year, { num: true, ph: year === null ? 'Plusieurs' : '' })}${field('genre', 'Genre', genre, { ph: genre === null ? 'Plusieurs' : '' })}</div>`
+      + (others ? `<label class="set-row plain"><span>Mettre aussi cet artiste sur ${others > 1 ? `les ${others} morceaux d'autres artistes` : "le morceau d'un autre artiste"}</span><input type="checkbox" class="switch" name="all"></label>` : '');
+  } else if (type === 'artist') {
+    const R = S.idx.artists.get(key);
+    if (!R || R.name === UNKNOWN_ARTIST || R.name === VARIOUS) return;
+    ids = R.ids;
+    title = "Modifier l'artiste";
+    head = coverHTML(R.coverKey, R.name, 'th round') + `<div class="meta"><div class="t1">${esc(R.name)}</div><div class="t2">${plural(R.albums.length, 'album', 'albums')} · ${plural(ids.length, 'morceau', 'morceaux')}</div></div>`;
+    fields = field('artist', "Nom de l'artiste", R.name, { sug: 'artist' });
+    note = "Si tu choisis un artiste qui existe déjà, les deux sont réunis. Les prochains morceaux ajoutés sous l'ancien nom suivront tout seuls.";
+    canReset = Object.values(S.aliases).some(v => norm(v) === key);
+  } else {
+    const t = S.tracks.get(key);
+    if (!t) return;
+    ids = [key];
+    title = 'Modifier le morceau';
+    head = coverHTML(t.coverKey, t.album || t.title, 'th') + `<div class="meta"><div class="t1">${esc(t.title)}</div><div class="t2">${esc(t.name)}</div></div>`;
+    fields = field('title', 'Titre', t.title) + field('artist', 'Artiste', t.artist, { sug: 'artist', ph: UNKNOWN_ARTIST }) + field('album', 'Album', t.album, { sug: 'album' })
+      + field('albumArtist', "Artiste de l'album", t.albumArtist, { sug: 'artist', ph: "Seulement s'il est différent" })
+      + `<div class="field-2">${field('track', 'Piste', t.track, { num: true })}${field('disc', 'Disque', t.disc, { num: true })}${field('year', 'Année', t.year, { num: true })}</div>` + field('genre', 'Genre', t.genre);
+  }
+  canReset ??= hasEdits(ids);
+  let back = S.page === 'tidy' ? { page: 'tidy' } : S.page === 'search' ? { page: 'search', q: $('#q')?.value || '' } : null;
+  if (S.page === 'edit') back = S.editing?.back || null;
+  S.editing = { type, key, ids: ids.slice(), back };
+  $('#page').innerHTML = `<div class="page-head"><button class="icon-btn" data-act="page-close" aria-label="Annuler">${ic('close')}</button><h1>${title}</h1><button class="btn sm" data-act="edit-save">Enregistrer</button></div>
+  <div class="page-body"><form id="edit-form" class="edit" novalidate><div class="edit-head">${head}</div>
+    ${guesses.length ? `<div class="sug-title">Suggestions</div><div class="pchips">${guesses.map(g => `<button type="button" class="pchip" data-act="edit-pick" data-for="artist" data-value="${esc(g.artist)}" ${g.album ? `data-album="${esc(g.album)}"` : ''}>${esc(guessLabel(g))}</button>`).join('')}</div>` : ''}
+    ${fields}
+    ${note ? `<p class="eq-note">${esc(note)}</p>` : ''}
+    <p class="eq-note">Tes fichiers sur Google Drive ne sont pas modifiés. La correction est gardée dans Ménestrel, même après une nouvelle analyse.</p>
+    ${canReset ? `<button type="button" class="link danger" data-act="edit-reset">${type === 'artist' ? "Annuler les changements de nom de cet artiste" : 'Revenir aux informations du fichier'}</button>` : ''}
+  </form></div>`;
+  $('#toast').classList.remove('show', 'has-act');
+  showPage('edit');
+  const form = $('#edit-form');
+  form.addEventListener('submit', e => { e.preventDefault(); saveEdit(form); });
+  form.addEventListener('input', e => { if (e.target.dataset.sug) suggestNames(e.target); });
+  form.addEventListener('focusin', e => { for (const b of form.querySelectorAll('.sug')) if (b.dataset.for !== e.target.name) b.innerHTML = ''; });
+}
+const guessLabel = g => (g.album ? `${g.artist} · ${g.album}` : g.artist);
+
+/** Pendant la frappe : propose les noms déjà présents, pour éviter de créer un presque-doublon. */
+function suggestNames(input) {
+  const box = input.closest('form').querySelector(`.sug[data-for="${input.name}"]`);
+  const q = norm(input.value);
+  const names = !q ? [] : input.dataset.sug === 'artist'
+    ? S.idx.artistList.map(R => R.name).filter(n => n !== UNKNOWN_ARTIST)
+    : [...new Set(S.idx.albumList.map(A => A.name))].filter(n => n !== NO_ALBUM);
+  const key = strongKey(input.value);
+  const hits = names.filter(n => n !== input.value && (norm(n).includes(q) || strongKey(n) === key))
+    .sort((a, b) => norm(b).startsWith(q) - norm(a).startsWith(q) || a.length - b.length).slice(0, 5);
+  box.innerHTML = hits.map(n => `<button type="button" class="pchip" data-act="edit-pick" data-for="${input.name}" data-value="${esc(n)}">${esc(n)}</button>`).join('');
+}
+function pickEditValue(el) {
+  const form = $('#edit-form');
+  form.elements[el.dataset.for].value = el.dataset.value;
+  if (el.dataset.album && form.elements.album) form.elements.album.value = el.dataset.album;
+  const box = form.querySelector(`.sug[data-for="${el.dataset.for}"]`);
+  if (box) box.innerHTML = '';
+}
+
+/** Nom saisi -> orthographe déjà utilisée dans la bibliothèque, s'il y en a une. */
+const knownSpelling = name => S.idx.artists.get(norm(name))?.name || name;
+function saveEdit(form) {
+  const { type, key, ids } = S.editing;
+  const val = k => (form.elements[k]?.value || '').replace(/\s+/g, ' ').trim();
+  const changed = k => form.elements[k] && form.elements[k].value !== form.elements[k].defaultValue;
+  const int = (k, min, max) => { const n = parseInt(val(k), 10); return n >= min && n <= max ? n : null; };
+  let artist = val('artist'), message = 'Enregistré';
+  // Même nom écrit autrement (accents, majuscules) : on corrige l'orthographe partout.
+  const respell = old => artist && norm(artist) === norm(old) && artist !== old;
+  const merged = name => { const a = S.aliases[norm(name)]; if (a && norm(a) !== norm(name)) message = `« ${name} » est réuni avec « ${a} »`; };
+
+  const edit = () => {
+    if (type === 'artist') {
+      const R = S.idx.artists.get(key);
+      if (!artist || artist === R.name) return;
+      const target = norm(artist) === key ? artist : knownSpelling(artist);
+      const existed = norm(target) !== key && S.idx.artists.has(norm(target));
+      addAlias(S.aliases, key, target);
+      message = existed ? `Réuni avec « ${target} »` : `Renommé « ${target} »`;
+    } else if (type === 'album') {
+      const A = S.idx.albums.get(key);
+      const old = A.artist;
+      const all = !!form.elements.all?.checked;
+      const newArtist = changed('artist') || all;
+      const spelling = respell(old);
+      if (spelling) addAlias(S.aliases, norm(old), artist);
+      else if (newArtist && artist) { artist = knownSpelling(artist); merged(artist); }
+      for (const id of ids) {
+        const t = S.tracks.get(id), patch = {};
+        if (changed('album')) patch.album = val('album');
+        if (changed('year')) patch.year = int('year', 1000, 2999);
+        if (changed('genre')) patch.genre = val('genre');
+        if (newArtist && !spelling) patch.albumArtist = artist;
+        if (newArtist && artist) {
+          const { main, rest } = splitFeat(t.artist);
+          if (all || !t.artist) patch.artist = artist;
+          else if (!spelling && norm(main) === norm(old)) patch.artist = artist + rest;
+        }
+        setEdit(id, patch);
+      }
+    } else {
+      const t = S.tracks.get(key), patch = {};
+      if (changed('title') && val('title')) patch.title = val('title');
+      if (changed('artist')) {
+        if (respell(t.artist) && !splitFeat(artist).rest) addAlias(S.aliases, norm(artist), artist);
+        else { patch.artist = splitFeat(artist).rest ? artist : knownSpelling(artist); merged(artist); }
+      }
+      if (changed('albumArtist')) { patch.albumArtist = val('albumArtist') && knownSpelling(val('albumArtist')); merged(val('albumArtist')); }
+      if (changed('album')) {
+        patch.album = val('album');
+        // Rejoint l'album du même nom et du même artiste s'il existe déjà.
+        const main = norm(splitFeat(patch.artist ?? t.artist).main);
+        const host = S.idx.albumList.find(A => norm(A.name) === norm(patch.album) && norm(A.artist) === main && !A.ids.includes(key));
+        const aa = host && S.tracks.get(host.ids[0]).albumArtist;
+        if (aa && patch.albumArtist === undefined) patch.albumArtist = aa;
+      }
+      if (changed('track')) patch.track = int('track', 1, 9999);
+      if (changed('disc')) patch.disc = int('disc', 1, 99);
+      if (changed('year')) patch.year = int('year', 1000, 2999);
+      if (changed('genre')) patch.genre = val('genre');
+      setEdit(key, patch);
+    }
+  };
+  document.activeElement?.blur?.();
+  const opts = { touched: type === 'track' ? new Set(ids) : undefined, get message() { return message; } };
+  commitEdit(edit, opts);
+}
+function commitEdit(fn, opts) {
+  const back = S.editing.back;
+  // Le message dépend du résultat : on applique d'abord, l'annonce vient ensuite.
+  let done = false;
+  const before = correctionsSnapshot();
+  const anchors = navAnchors(opts.touched);
+  fn();
+  if (correctionsSnapshot() !== before) { S.undo = before; done = true; }
+  S.editing = { ...S.editing, back };
+  leavePage();
+  if (done) { refreshLibrary(anchors); toast(opts.message, 6000, { act: 'undo', label: 'Annuler' }); }
+}
+function resetEdit() {
+  const { type, key, ids } = S.editing;
+  commitEdit(() => {
+    if (type === 'artist') { for (const k of Object.keys(S.aliases)) if (norm(S.aliases[k]) === key) delete S.aliases[k]; }
+    else for (const id of ids) setEdit(id, Object.fromEntries(FIELDS.map(k => [k, undefined])));
+  }, { message: "Informations d'origine rétablies" });
+}
+function leavePage() {
+  const page = S.page, back = S.editing?.back;
+  S.editing = null;
+  if (page === 'edit' && back?.page === 'tidy') openTidy();
+  else if (page === 'edit' && back?.page === 'search') openSearch(back.q);
+  else closePage();
+}
+
+// ---------- page « Noms et doublons » ----------
+function openTidy() {
+  if (!S.tidy) checkNames();
+  renderTidy();
+  showPage('tidy');
+}
+const allSuggestions = () => [...S.tidy.unknown, ...S.tidy.artists, ...S.tidy.albums, ...S.tidy.dups];
+const keepOf = s => S.tidyKeep[s.id] ?? s.keep;
+const ALBUM_REASON = {
+  same: 'Album présent en plusieurs parties', discs: 'Album en plusieurs disques', edition: 'Deux éditions du même album ?',
+  close: 'Titres presque identiques', artist: 'Même titre, une partie classée en artistes divers',
+};
+const discsTitle = s => bestSpelling(s.items.map(i => [i.base, i.tracks]));
+
+function tidyCard(s) {
+  const d = `data-s="${esc(s.id)}"`;
+  const foot = (yes, no, label) => `<div class="tc-foot"><button class="btn sm" data-act="${yes}" ${d}>${label}</button><button class="btn sm ghost" data-act="tidy-ignore" ${d}>${no}</button></div>`;
+  if (s.kind === 'unknown') {
+    const g = s.guesses.map((x, i) => `<button class="pchip" data-act="tidy-guess" ${d} data-i="${i}">${esc(guessLabel(x))}</button>`).join('');
+    const where = s.folder && s.folder !== s.name ? ` · dossier « ${esc(s.folder)} »` : '';
+    return `<div class="tc"><div class="tc-head">${coverHTML(s.coverKey, s.name, 'th')}<div class="meta"><div class="t1">${esc(s.name)}</div><div class="t2">${plural(s.tracks, 'morceau', 'morceaux')}${where}</div></div></div>
+      ${g ? `<div class="tc-ask">C'est de…</div><div class="pchips">${g}</div>` : '<div class="tc-ask">Aucune piste dans les titres et les dossiers.</div>'}
+      <div class="tc-foot"><button class="btn sm ghost" data-act="edit-album" data-key="${esc(s.key)}">${ic('edit')}<span>Saisir</span></button><button class="btn sm ghost" data-act="tidy-ignore" ${d}>Laisser ainsi</button></div></div>`;
+  }
+  if (s.kind === 'dup') {
+    const n = s.pairs.length;
+    const info = t => [t.bitrate ? `${t.bitrate} kb/s` : '', t.size ? fmtSize(t.size) : '', S.folders.get(t.folderId)?.name].filter(Boolean).join(' · ');
+    return `<div class="tc"><div class="tc-head">${coverHTML(s.coverKey, s.album, 'th')}<div class="meta"><div class="t1">${esc(s.album || NO_ALBUM)}</div><div class="t2">${esc(s.artist)}</div></div></div>
+      <details><summary>${plural(n, 'morceau en double', 'morceaux en double')}</summary>${s.pairs.slice(0, 40).map(p => { const k = S.tracks.get(p.keep), h = S.tracks.get(p.hide); return `<div class="dup"><b>${esc(k.title)}</b><span>Gardé : ${esc(info(k))}</span><span>Masqué : ${esc(info(h))}</span></div>`; }).join('')}</details>
+      ${foot('tidy-hide', 'Garder les deux', n > 1 ? 'Masquer les copies' : 'Masquer la copie')}</div>`;
+  }
+  const twins = s.kind === 'album' && s.items.every(i => i.name === s.items[0].name && i.artist === s.items[0].artist);
+  const keep = keepOf(s), fixed = s.reason === 'discs' || twins; // rien à choisir
+  const opts = s.items.map((it, i) => {
+    const sub = s.kind === 'artist' ? [it.albums ? plural(it.albums, 'album', 'albums') : '', plural(it.tracks, 'morceau', 'morceaux')] : [twins ? '' : it.artist, fixed && it.disc ? `disque ${it.disc}` : '', plural(it.tracks, 'morceau', 'morceaux'), twins ? `dossier « ${S.folders.get(S.tracks.get(S.idx.albums.get(it.key)?.ids[0])?.folderId)?.name || ''} »` : ''];
+    const inner = `${coverHTML(it.coverKey, it.name, s.kind === 'artist' ? 'th round' : 'th')}<div class="meta"><div class="t1">${esc(it.name)}</div><div class="t2">${esc(sub.filter(Boolean).join(' · '))}</div></div>`;
+    return fixed ? `<div class="opt">${inner}</div>` : `<button class="opt${i === keep ? ' on' : ''}" data-act="tidy-keep" ${d} data-i="${i}" role="radio" aria-checked="${i === keep}"><i class="dot"></i>${inner}</button>`;
+  }).join('');
+  const ask = s.kind === 'artist' ? (s.sure ? 'Même artiste. Nom à garder :' : 'Peut-être le même artiste. Nom à garder :') : ALBUM_REASON[s.reason] + (s.reason === 'discs' ? ` : réunis sous « ${esc(discsTitle(s))} »` : twins ? '' : s.reason === 'edition' ? ' À garder :' : '. À garder :');
+  return `<div class="tc"><div class="tc-ask">${ask}</div><div class="opts">${opts}</div>${foot('tidy-merge', s.kind === 'artist' ? 'Artistes différents' : 'Albums différents', 'Réunir')}</div>`;
+}
+
+function correctionCounts() {
+  const all = Object.entries(S.edits);
+  return {
+    artists: Object.keys(S.aliases).length,
+    tracks: all.filter(([id, e]) => S.raw.has(id) && FIELDS.some(k => Object.hasOwn(e, k))).length,
+    hidden: all.filter(([id]) => S.raw.has(id) && isHidden(id)).length,
+    ignored: S.ignored.size,
+  };
+}
+function correctionsSummary() {
+  const c = correctionCounts();
+  const parts = [c.artists && plural(c.artists, 'nom d\'artiste corrigé', 'noms d\'artistes corrigés'), c.tracks && plural(c.tracks, 'morceau corrigé', 'morceaux corrigés'), c.hidden && plural(c.hidden, 'copie masquée', 'copies masquées')].filter(Boolean);
+  return parts.length ? `<div class="set-row"><span class="t2">${parts.join(' · ')}</span></div>` : '';
+}
+
+function renderTidy() {
+  const p = $('#page');
+  const T = S.tidy;
+  const top = S.page === 'tidy' ? $('#page .page-body')?.scrollTop || 0 : 0;
+  const MAX = 40;
+  const section = (title, list) => (list.length ? `<div class="sec-head"><span>${title} · ${list.length}</span></div>${list.slice(0, MAX).map(tidyCard).join('')}${list.length > MAX ? `<p class="tc-more">Les ${list.length - MAX} suivants s'afficheront au fur et à mesure.</p>` : ''}` : '');
+  const sure = [...T.artists, ...T.albums].filter(s => s.sure).length;
+  const c = correctionCounts();
+  let names = '';
+  if (c.artists) {
+    const spell = new Map(); // nom tel qu'écrit dans les fichiers
+    for (const r of [...Object.values(S.edits), ...S.raw.values()]) for (const v of [r.artist, r.albumArtist]) for (const n of [v, splitFeat(v).main]) if (n && Object.hasOwn(S.aliases, norm(n))) spell.set(norm(n), n);
+    names = Object.entries(S.aliases).sort((a, b) => cmp(a[1], b[1])).map(([k, v]) => `<div class="set-row"><span><span class="t2">${esc(spell.get(k) || k)}</span> → <b>${esc(v)}</b></span><button class="link" data-act="tidy-split" data-key="${esc(k)}">Annuler</button></div>`).join('');
+  }
+  const any = c.artists || c.tracks || c.hidden || c.ignored;
+  p.innerHTML = `<div class="page-head"><button class="icon-btn" data-act="page-close" aria-label="Retour">${ic('back')}</button><h1>Noms et doublons</h1></div>
+  <div class="page-body tidy">
+    ${S.scan ? '<p class="tc-more">Analyse en cours : la liste sera complète à la fin.</p>' : ''}
+    ${T.total ? '' : `<div class="empty">${ic('check')}<h2>Tout est en ordre</h2><p>Aucun nom proche, album éclaté ou morceau en double.</p></div>`}
+    ${sure > 1 ? `<div class="tidy-all"><button class="btn wide" data-act="tidy-all">${ic('merge')}<span>Réunir les ${sure} cas évidents</span></button><p class="eq-note">Même nom à la ponctuation, aux majuscules ou à un « The » près, et albums coupés en plusieurs parties.</p></div>` : ''}
+    ${section('Artiste à renseigner', T.unknown)}${section('Artistes au nom proche', T.artists)}${section('Albums à réunir', T.albums)}${section('Morceaux en double', T.dups)}
+    <div class="settings"><section><h3>Mes corrections</h3>
+      ${any ? '' : '<div class="set-row"><span class="t2">Aucune pour le moment.</span></div>'}
+      ${names}
+      ${c.tracks ? `<div class="set-row"><span>${plural(c.tracks, 'morceau corrigé', 'morceaux corrigés')}</span></div>` : ''}
+      ${c.hidden ? `<div class="set-row"><span>${plural(c.hidden, 'copie masquée', 'copies masquées')}<span class="t2"> (toujours visible${c.hidden > 1 ? 's' : ''} dans Dossiers)</span></span><button class="link" data-act="tidy-unhide">Réafficher</button></div>` : ''}
+      ${c.ignored ? `<div class="set-row"><span>${plural(c.ignored, 'proposition écartée', 'propositions écartées')}</span><button class="link" data-act="tidy-unignore">Revoir</button></div>` : ''}
+      <div class="set-row"><button class="btn sm ghost" data-act="corr-export" ${any ? '' : 'disabled'}>Sauvegarder</button><label class="btn sm ghost">Restaurer<input type="file" accept=".json,application/json" data-change="corr-import" hidden></label></div>
+      <p class="eq-note">Si tu supprimes l'appli de l'écran d'accueil, l'iPhone efface aussi tes corrections. Une sauvegarde permet de les retrouver.</p>
+      ${any ? `<div class="set-row"><button class="link danger" data-act="corr-clear">Annuler toutes mes corrections</button></div>` : ''}
+    </section></div>
+  </div>`;
+  const body = $('#page .page-body');
+  body.scrollTop = top;
+}
+
+function mergeSuggestion(s) {
+  const target = s.items[keepOf(s)];
+  if (s.kind === 'artist') {
+    for (const it of s.items) if (it !== target) addAlias(S.aliases, it.key, target.name);
+    return;
+  }
+  const name = s.reason === 'discs' ? discsTitle(s) : target.name;
+  for (const it of s.items) {
+    for (const id of S.idx.albums.get(it.key)?.ids || []) {
+      const t = S.tracks.get(id);
+      const patch = { album: name, albumArtist: target.artist };
+      if (it.disc && (s.reason === 'discs' || !t.disc)) patch.disc = it.disc;
+      setEdit(id, patch);
+    }
+  }
+}
+const suggestion = el => allSuggestions().find(s => s.id === el.dataset.s);
+const TIDY_ACTIONS = {
+  'tidy-open': () => openTidy(),
+  'tidy-keep': el => { S.tidyKeep[el.dataset.s] = +el.dataset.i; renderTidy(); },
+  'tidy-merge': el => { const s = suggestion(el); if (s) changeLibrary(() => mergeSuggestion(s), { message: `Réuni sous « ${s.reason === 'discs' ? discsTitle(s) : s.items[keepOf(s)].name} »` }); },
+  'tidy-ignore': el => changeLibrary(() => S.ignored.add(el.dataset.s), { message: 'Proposition écartée' }),
+  'tidy-guess': el => {
+    const s = suggestion(el), g = s?.guesses[+el.dataset.i];
+    const A = s && S.idx.albums.get(s.key);
+    if (!A || !g) return;
+    changeLibrary(() => {
+      for (const id of A.ids) setEdit(id, { artist: g.artist, albumArtist: g.artist, ...(g.album ? { album: g.album } : {}) });
+    }, { message: `« ${g.album || A.name} » classé chez ${g.artist}` });
+  },
+  'tidy-hide': el => {
+    const s = suggestion(el);
+    if (s) changeLibrary(() => { for (const p of s.pairs) setEdit(p.hide, { hidden: p.keep }); }, { message: plural(s.pairs.length, 'copie masquée', 'copies masquées') });
+  },
+  'tidy-all': () => {
+    const list = [...S.tidy.artists, ...S.tidy.albums].filter(s => s.sure);
+    changeLibrary(() => list.forEach(mergeSuggestion), { message: plural(list.length, 'cas réuni', 'cas réunis') });
+  },
+  'tidy-split': el => changeLibrary(() => { delete S.aliases[el.dataset.key]; }, { message: "Nom d'origine rétabli" }),
+  'tidy-unhide': () => changeLibrary(() => { for (const id of Object.keys(S.edits)) if (S.edits[id].hidden) setEdit(id, { hidden: undefined }); }, { message: 'Copies réaffichées' }),
+  'tidy-unignore': () => changeLibrary(() => S.ignored.clear(), { message: 'Propositions à revoir' }),
+  'corr-export': () => exportCorrections(),
+  'corr-clear': async () => {
+    if (!await askConfirm('Annuler toutes tes corrections et revenir aux informations des fichiers ?', 'Tout annuler', true)) return;
+    changeLibrary(() => { S.edits = {}; S.aliases = {}; S.ignored = new Set(); }, { message: 'Corrections annulées' });
+  },
+};
+
+async function exportCorrections() {
+  const d = new Date();
+  const name = `menestrel-corrections-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.json`;
+  const json = JSON.stringify({ app: 'menestrel', version: 1, edits: S.edits, aliases: S.aliases, ignored: [...S.ignored] });
+  const file = new File([json], name, { type: 'application/json' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return; } catch (e) { if (e?.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+async function importCorrections(file) {
+  if (!file) return;
+  let data = null;
+  try { data = JSON.parse(await file.text()); } catch { /* traité juste après */ }
+  const obj = v => v && typeof v === 'object' && !Array.isArray(v);
+  if (data?.app !== 'menestrel' || !obj(data.edits) || !obj(data.aliases)) { toast("Ce fichier n'est pas une sauvegarde de corrections Ménestrel"); return; }
+  const done = changeLibrary(() => {
+    for (const [id, e] of Object.entries(data.edits)) {
+      if (!obj(e)) continue;
+      const clean = {};
+      for (const k of [...FIELDS, 'hidden']) if (Object.hasOwn(e, k) && (e[k] === null || ['string', 'number'].includes(typeof e[k]))) clean[k] = e[k];
+      if (Object.keys(clean).length) S.edits[id] = { ...S.edits[id], ...clean };
+    }
+    for (const [k, v] of Object.entries(data.aliases)) if (typeof v === 'string' && norm(v)) S.aliases[k] = v;
+    for (const i of Array.isArray(data.ignored) ? data.ignored : []) if (typeof i === 'string') S.ignored.add(i);
+  }, { message: 'Corrections restaurées' });
+  if (!done) toast('Ces corrections sont déjà en place');
+}
+
 // ---------- actions (délégation des clics) ----------
 const ACTIONS = {
+  'edit-album': el => openEdit('album', el.dataset.key),
+  'edit-artist': el => openEdit('artist', el.dataset.key),
+  'edit-track': el => openEdit('track', el.dataset.id),
+  'edit-save': () => $('#edit-form')?.requestSubmit(),
+  'edit-pick': el => pickEditValue(el),
+  'edit-reset': () => resetEdit(),
+  undo: () => undoLast(),
+  ...TIDY_ACTIONS,
   tab: el => switchTab(el.dataset.tab),
   back,
   'open-album': el => go({ v: 'album', key: el.dataset.key }),
@@ -1344,9 +1840,9 @@ const ACTIONS = {
   'track-pin': el => pinIds([el.dataset.id]),
   'track-unpin': el => unpinIds([el.dataset.id]),
   'track-info': el => { openInfo(el.dataset.id); return 'keep'; },
-  'goto-album': el => { const t = S.tracks.get(el.dataset.id); if (t) go({ v: 'album', key: albumKey(t) }); },
+  'goto-album': el => { const t = shownTrack(el.dataset.id); if (t) go({ v: 'album', key: albumKey(t) }); },
   'goto-artist': el => {
-    const t = S.tracks.get(el.dataset.id);
+    const t = shownTrack(el.dataset.id);
     if (!t) return;
     const A = S.idx.albums.get(albumKey(t));
     go({ v: 'artist', key: norm(A?.artist || t.albumArtist || t.artist) });
@@ -1435,7 +1931,7 @@ const ACTIONS = {
   },
   'search-open': () => openSearch(),
   'settings-open': () => openSettings(),
-  'page-close': () => closePage(),
+  'page-close': () => leavePage(),
   'set-theme': el => { S.settings.theme = el.dataset.v; applyTheme(); saveSettings(); renderSettings(); },
   rescan: () => { if (S.page === 'settings') closePage(); startScan(); },
   'pick-folder': () => openPicker(false),
@@ -1464,11 +1960,12 @@ const ACTIONS = {
   reconnect: () => { savePlayerState(); try { auth.login(); } catch (e) { toast(e.message); } },
   'switch-account': () => { savePlayerState(); try { auth.login({ chooseAccount: true }); } catch (e) { toast(e.message); } },
   logout: async () => {
-    if (!await askConfirm("Se déconnecter et effacer la bibliothèque de cet iPhone ? Ta musique sur Drive n'est pas touchée.", 'Se déconnecter', true)) return;
+    if (!await askConfirm("Se déconnecter et effacer la bibliothèque de cet iPhone ? Ta musique sur Drive n'est pas touchée et tes corrections de noms sont conservées.", 'Se déconnecter', true)) return;
     player.clear();
     auth.logout();
     await cache.clear({ keepPinned: false }).catch(() => {});
     await db.wipe().catch(() => {});
+    await saveCorrections().catch(() => {});
     ls.remove('menestrel.state');
     location.reload();
   },
@@ -1498,6 +1995,7 @@ document.addEventListener('change', e => {
   const el = e.target.closest('[data-change]');
   if (!el) return;
   const k = el.dataset.change;
+  if (k === 'corr-import') { importCorrections(el.files[0]); el.value = ''; return; }
   if (k === 'autocache') S.settings.autoCache = el.checked;
   if (k === 'resume') S.settings.resume = el.checked;
   if (k === 'eq-enabled') {
@@ -1562,6 +2060,7 @@ async function init() {
   if (params.has('demo') || framed || ls.get('menestrel.demo') === '1') {
     S.settings.theme = ls.get('menestrel.theme') || 'light';
     normalizeEq();
+    setPrefetchDepth();
     applyTheme();
     await cache.init().catch(() => {});
     await startDemo();
@@ -1572,6 +2071,7 @@ async function init() {
   try {
     S.settings = { ...DEFAULTS, ...(await db.kvGet('settings', {})) };
     normalizeEq();
+    setPrefetchDepth();
     S.user = await db.kvGet('user', null);
   } catch (e) { console.warn(e); }
   applyTheme();

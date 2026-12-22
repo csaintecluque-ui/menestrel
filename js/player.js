@@ -64,6 +64,7 @@ export class Player extends EventTarget {
     for (const ev of ['play', 'playing', 'pause', 'waiting']) {
       audio.addEventListener(ev, () => {
         if (this._isSilent()) return;
+        if (ev === 'playing') { this._setupMediaSession(); this._positionState(); }
         if (navigator.mediaSession) navigator.mediaSession.playbackState = audio.paused ? 'paused' : 'playing';
         this.emit('state');
       });
@@ -72,13 +73,12 @@ export class Player extends EventTarget {
       if (this._isSilent()) return;
       this.emit('time');
       const now = Date.now();
-      if (now - this._lastPos > 4000) { this._lastPos = now; this._positionState(); }
+      if (this.hasSource && now - this._lastPos > 4000) { this._lastPos = now; this._positionState(); }
     });
     audio.addEventListener('error', () => {
       if (this._isSilent() || !audio.src) return;
       this.emit('mediaerror', { id: this.current, code: audio.error?.code });
     });
-    this._setupMediaSession();
   }
 
   emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
@@ -133,7 +133,9 @@ export class Player extends EventTarget {
     const a = this.audio;
     let url = this.urls.get(id);
     if (!url) {
-      if (!this._isSilent()) a.pause();
+      // Écran verrouillé : on laisse jouer le morceau en cours pendant le chargement du suivant.
+      // Si on le mettait en pause, iOS endormirait l'appli avant la fin du téléchargement.
+      if (!this._isSilent() && !(document.hidden && autoplay && !a.paused)) a.pause();
       this.loading = true;
       this.loadProgress = 0;
       this.emit('loading');
@@ -151,6 +153,7 @@ export class Player extends EventTarget {
         this.loading = false;
         this.emit('loading');
         this.emit('loaderror', { id, error });
+        if (!this.loading) a.pause(); // sauf si l'appli est déjà passée à un morceau disponible
         return;
       }
       this.loading = false;
@@ -223,7 +226,7 @@ export class Player extends EventTarget {
   }
 
   _onEnded() {
-    if (this._isSilent()) return;
+    if (this._isSilent() || this.loading) return;
     if (this.stopAfterCurrent) { this.stopAfterCurrent = false; this.emit('sleepdone'); return; }
     if (this.repeat === 'one') { this.audio.currentTime = 0; this.audio.play().catch(() => {}); return; }
     const n = this.index + 1;
@@ -369,16 +372,23 @@ export class Player extends EventTarget {
     return true;
   }
 
+  /**
+   * Boutons de l'écran verrouillé et du centre de contrôle.
+   * iOS ignore ces réglages tant qu'aucun son ne joue vraiment, et affiche alors ses boutons ±10 s.
+   * On les déclare donc à chaque début de lecture (événement « playing »), jamais au lancement,
+   * en retirant explicitement les sauts de 10 s pour laisser la place à précédent / suivant.
+   */
   _setupMediaSession() {
     const ms = navigator.mediaSession;
     if (!ms) return;
     const h = (action, fn) => { try { ms.setActionHandler(action, fn); } catch { /* non pris en charge */ } };
-    h('play', () => this.play());
-    h('pause', () => this.pause());
+    h('seekbackward', null);
+    h('seekforward', null);
     h('previoustrack', () => this.prev());
     h('nexttrack', () => this.next());
+    h('play', () => this.play());
+    h('pause', () => this.pause());
     h('seekto', d => { if (d && d.seekTime != null) this.seek(d.seekTime); });
-    // Pas de seekbackward/seekforward : sur iPhone, ils remplaceraient les boutons « morceau précédent/suivant ».
   }
   _updateMediaSession() {
     const ms = navigator.mediaSession;
